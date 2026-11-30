@@ -68,6 +68,23 @@ module tb_iommu_axi_wrapper;
     // DUT
     iommu_axi_wrapper dut (.*);
 
+    // AXI protocol checkers (tb/common/axi_protocol_checker.sv) on the device and memory ports
+    axi_protocol_checker #(.AW_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .W_PW(AXI_DATA_W+AXI_STRB_W+1), .B_PW(AXI_ID_W+2), .AR_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .R_PW(AXI_ID_W+AXI_DATA_W+2+1), .NAME("iommu_dev"), .IDX(0)) chk_dev (
+        .clk, .rst(srst),
+        .awvalid(s_axi_awvalid), .awready(s_axi_awready), .awpayload({s_axi_awid, s_axi_awaddr, s_axi_awlen, s_axi_awsize, s_axi_awburst}), .awlen(s_axi_awlen),
+        .wvalid(s_axi_wvalid), .wready(s_axi_wready), .wpayload({s_axi_wdata, s_axi_wstrb, s_axi_wlast}), .wlast(s_axi_wlast),
+        .bvalid(s_axi_bvalid), .bready(s_axi_bready), .bpayload({s_axi_bid, s_axi_bresp}),
+        .arvalid(s_axi_arvalid), .arready(s_axi_arready), .arpayload({s_axi_arid, s_axi_araddr, s_axi_arlen, s_axi_arsize, s_axi_arburst}), .arlen(s_axi_arlen),
+        .rvalid(s_axi_rvalid), .rready(s_axi_rready), .rpayload({s_axi_rid, s_axi_rdata, s_axi_rresp, s_axi_rlast}), .rlast(s_axi_rlast));
+    axi_protocol_checker #(.AW_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .W_PW(AXI_DATA_W+AXI_STRB_W+1), .B_PW(AXI_ID_W+2), .AR_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .R_PW(AXI_ID_W+AXI_DATA_W+2+1), .NAME("iommu_mem"), .IDX(0)) chk_mem (
+        .clk, .rst(srst),
+        .awvalid(m_axi_awvalid), .awready(m_axi_awready), .awpayload({m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize, m_axi_awburst}), .awlen(m_axi_awlen),
+        .wvalid(m_axi_wvalid), .wready(m_axi_wready), .wpayload({m_axi_wdata, m_axi_wstrb, m_axi_wlast}), .wlast(m_axi_wlast),
+        .bvalid(m_axi_bvalid), .bready(m_axi_bready), .bpayload({m_axi_bid, m_axi_bresp}),
+        .arvalid(m_axi_arvalid), .arready(m_axi_arready), .arpayload({m_axi_arid, m_axi_araddr, m_axi_arlen, m_axi_arsize, m_axi_arburst}), .arlen(m_axi_arlen),
+        .rvalid(m_axi_rvalid), .rready(m_axi_rready), .rpayload({m_axi_rid, m_axi_rdata, m_axi_rresp, m_axi_rlast}), .rlast(m_axi_rlast));
+
+
     // ==================== Memory-side AXI slave model ====================
     logic [31:0] slave_mem [0:16383];
 
@@ -261,7 +278,10 @@ module tb_iommu_axi_wrapper;
         s_axi_wstrb  = 4'hF;
         s_axi_wlast  = 1;
         s_axi_wvalid = 1;
+        // hold WVALID until WREADY is seen at a clock edge (the wrapper translates before taking W)
+        timeout = 0;
         @(posedge clk);
+        while (!s_axi_wready && timeout < 200) begin @(posedge clk); timeout = timeout + 1; end
         @(negedge clk);
         s_axi_wvalid = 0;
         s_axi_wlast  = 0;
@@ -430,6 +450,9 @@ module tb_iommu_axi_wrapper;
         test_register_access();
         test_back_to_back();
         test_interrupt();
+
+        check("AXI protocol checker -- 0 violations on device and memory ports", chk_dev.errors == 0 && chk_mem.errors == 0);
+        chk_dev.report(); chk_mem.report();
 
         $display("\n========================================");
         $display("Results: %0d/%0d passed", pass_count, test_count);

@@ -1,0 +1,18 @@
+# CI: SystemVerilog testbenches and the audit tests under Icarus Verilog.  Any AXI
+# protocol violation reported by tb/common/axi_protocol_checker.sv fails the run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  sv-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Icarus Verilog
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Run SystemVerilog tests and audit tests
+        run: bash scripts/run_all_sv.sh

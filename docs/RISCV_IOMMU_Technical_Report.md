@@ -642,7 +642,7 @@ master (memory side) interfaces.
 These never overlap because translation completes before forwarding begins.
 
 **Simplified AXI constraints**:
-- Single-beat transfers only (`awlen = 0`, `arlen = 0`)
+- Bursts supported since the 30 Nov 2026 audit fixes (see README); one translation per burst
 - Fixed size = 4 bytes (`awsize/arsize = 3'b010`)
 - INCR burst type only
 - One outstanding transaction at a time

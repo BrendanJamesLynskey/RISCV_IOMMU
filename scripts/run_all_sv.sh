@@ -19,7 +19,7 @@ TESTS[tb_io_permission_checker]="iommu_pkg.sv io_permission_checker.sv"
 TESTS[tb_fault_handler]="iommu_pkg.sv fault_handler.sv"
 TESTS[tb_iommu_reg_file]="iommu_pkg.sv fault_handler.sv iommu_reg_file.sv"
 TESTS[tb_iommu_core]="iommu_pkg.sv lru_tracker.sv iotlb.sv device_context_cache.sv io_ptw.sv io_permission_checker.sv fault_handler.sv iommu_core.sv"
-TESTS[tb_iommu_axi_wrapper]="iommu_pkg.sv lru_tracker.sv iotlb.sv device_context_cache.sv io_ptw.sv io_permission_checker.sv fault_handler.sv iommu_reg_file.sv iommu_core.sv iommu_axi_wrapper.sv"
+TESTS[tb_iommu_axi_wrapper]="iommu_pkg.sv lru_tracker.sv iotlb.sv device_context_cache.sv io_ptw.sv io_permission_checker.sv fault_handler.sv iommu_reg_file.sv iommu_core.sv iommu_axi_wrapper.sv ../tb/common/axi_protocol_checker.sv"
 
 for TB_NAME in "${!TESTS[@]}"; do
     RTL_FILES=""
@@ -32,7 +32,7 @@ for TB_NAME in "${!TESTS[@]}"; do
     iverilog -g2012 -o "${TB_NAME}.vvp" $RTL_FILES "$TB_DIR/${TB_NAME}.sv"
 
     echo "Running $TB_NAME..."
-    if vvp "${TB_NAME}.vvp" | tee "${TB_NAME}.log" | grep -q "ALL TESTS PASSED"; then
+    if vvp "${TB_NAME}.vvp" </dev/null | tee "${TB_NAME}.log" | grep -q "ALL TESTS PASSED"; then
         echo ">>> $TB_NAME: PASSED"
         PASS=$((PASS + 1))
     else
@@ -40,6 +40,17 @@ for TB_NAME in "${!TESTS[@]}"; do
         FAIL=$((FAIL + 1))
     fi
 done
+
+# Audit tests (30 Nov 2026): R/B hold, bursts, 4 KB crossing, faulting burst, protocol checker
+echo "========================================"
+echo "Running audit tests (tb/audit)..."
+AUDIT_OUT=$(bash "$PROJ_DIR/tb/audit/run_audit.sh" </dev/null 2>&1)
+echo "$AUDIT_OUT" | grep -E "FAIL|RESULTS|AXI-CHK"
+if echo "$AUDIT_OUT" | grep -qE "RESULTS ([0-9]+)/\1 passed"; then
+    echo ">>> tb_audit_iommu_axi_wrapper: PASSED"; PASS=$((PASS + 1))
+else
+    echo ">>> tb_audit_iommu_axi_wrapper: FAILED"; FAIL=$((FAIL + 1))
+fi
 
 echo ""
 echo "========================================"
