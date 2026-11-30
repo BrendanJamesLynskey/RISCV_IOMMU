@@ -92,7 +92,6 @@ module iommu_axi_wrapper
     // ==================== Wrapper FSM ====================
     typedef enum logic [3:0] {
         W_IDLE,
-        W_ACCEPT_WDATA,
         W_TRANSLATE,
         W_TRANSLATE_WAIT,
         W_TRANSLATE_DONE,
@@ -101,6 +100,7 @@ module iommu_axi_wrapper
         W_FWD_WR_ADDR,
         W_FWD_WR_DATA,
         W_FWD_WR_RESP,
+        W_ERR_WR_DRAIN,
         W_ERR_RD_RESP,
         W_ERR_WR_RESP,
         W_CORE_MEM_RD_ADDR,
@@ -113,8 +113,16 @@ module iommu_axi_wrapper
     logic                   r_is_read_txn;
     logic [AXI_ID_W-1:0]   r_txn_id;
     logic [AXI_ADDR_W-1:0] r_txn_addr;
-    logic [AXI_DATA_W-1:0] r_txn_wdata;
-    logic [AXI_STRB_W-1:0] r_txn_wstrb;
+    logic [7:0]            r_txn_len;     // AxLEN: beats - 1
+    logic [2:0]            r_txn_size;
+    logic [1:0]            r_txn_burst;
+    logic [7:0]            r_beat;        // beat counter inside the burst
+    wire                   r_last_beat = (r_beat == r_txn_len);
+    // An INCR burst must stay inside one 4 KB page (AXI4 A3.4.1); the IOMMU translates
+    // once per burst, so a burst that crosses a page is answered with SLVERR.
+    wire [12:0]            r_burst_bytes = ({5'b0, r_txn_len} + 13'd1) << r_txn_size;
+    wire                   r_crosses_4k  = (r_txn_burst == 2'b01) &&
+                                           (({1'b0, r_txn_addr[11:0]} + r_burst_bytes) > 13'h1000);
     logic [DEVICE_ID_W-1:0] r_txn_device_id;
 
     // Translated address
@@ -267,8 +275,10 @@ module iommu_axi_wrapper
             r_is_read_txn   <= 1'b0;
             r_txn_id        <= '0;
             r_txn_addr      <= '0;
-            r_txn_wdata     <= '0;
-            r_txn_wstrb     <= '0;
+            r_txn_len       <= '0;
+            r_txn_size      <= 3'b010;
+            r_txn_burst     <= 2'b01;
+            r_beat          <= '0;
             r_txn_device_id <= '0;
             r_translated_addr <= '0;
             r_txn_fault     <= 1'b0;
@@ -278,6 +288,9 @@ module iommu_axi_wrapper
                 r_is_read_txn   <= 1'b1;
                 r_txn_id        <= s_axi_arid;
                 r_txn_addr      <= s_axi_araddr;
+                r_txn_len       <= s_axi_arlen;
+                r_txn_size      <= s_axi_arsize;
+                r_txn_burst     <= s_axi_arburst;
                 r_txn_device_id <= {{(DEVICE_ID_W-AXI_ID_W){1'b0}}, s_axi_arid};
             end
             // Accept write address
@@ -285,17 +298,23 @@ module iommu_axi_wrapper
                 r_is_read_txn   <= 1'b0;
                 r_txn_id        <= s_axi_awid;
                 r_txn_addr      <= s_axi_awaddr;
+                r_txn_len       <= s_axi_awlen;
+                r_txn_size      <= s_axi_awsize;
+                r_txn_burst     <= s_axi_awburst;
                 r_txn_device_id <= {{(DEVICE_ID_W-AXI_ID_W){1'b0}}, s_axi_awid};
             end
-            // Accept write data (wready is comb, use wvalid only)
-            if (wstate == W_ACCEPT_WDATA && s_axi_wvalid) begin
-                r_txn_wdata <= s_axi_wdata;
-                r_txn_wstrb <= s_axi_wstrb;
-            end
+            // Beat counter: cleared while idle, +1 per beat handshake on the device side
+            if (wstate == W_IDLE)
+                r_beat <= '0;
+            else if ((wstate == W_FWD_RD_DATA  && m_axi_rvalid && s_axi_rready) ||
+                     (wstate == W_ERR_RD_RESP  && s_axi_rready) ||
+                     (wstate == W_FWD_WR_DATA  && s_axi_wvalid && m_axi_wready) ||
+                     (wstate == W_ERR_WR_DRAIN && s_axi_wvalid))
+                r_beat <= r_beat + 8'd1;
             // Latch translation result
             if (wstate == W_TRANSLATE_WAIT && core_txn_done) begin
                 r_translated_addr <= core_txn_paddr;
-                r_txn_fault       <= core_txn_fault;
+                r_txn_fault       <= core_txn_fault || r_crosses_4k;
             end
         end
     end
@@ -388,14 +407,8 @@ module iommu_axi_wrapper
                     wstate_next   = W_TRANSLATE;
                 end else if (s_axi_awvalid) begin
                     s_axi_awready = 1'b1;
-                    wstate_next   = W_ACCEPT_WDATA;
+                    wstate_next   = W_TRANSLATE;
                 end
-            end
-
-            W_ACCEPT_WDATA: begin
-                s_axi_wready = 1'b1;
-                if (s_axi_wvalid)
-                    wstate_next = W_TRANSLATE;
             end
 
             W_TRANSLATE: begin
@@ -419,7 +432,7 @@ module iommu_axi_wrapper
                     if (r_is_read_txn)
                         wstate_next = W_ERR_RD_RESP;
                     else
-                        wstate_next = W_ERR_WR_RESP;
+                        wstate_next = W_ERR_WR_DRAIN;
                 end else begin
                     if (r_is_read_txn)
                         wstate_next = W_FWD_RD_ADDR;
@@ -449,65 +462,75 @@ module iommu_axi_wrapper
                 m_axi_arvalid = 1'b1;
                 m_axi_araddr  = r_translated_addr;
                 m_axi_arid    = r_txn_id;
-                m_axi_arlen   = 8'b0;
-                m_axi_arsize  = 3'b010;
-                m_axi_arburst = 2'b01;
+                m_axi_arlen   = r_txn_len;
+                m_axi_arsize  = r_txn_size;
+                m_axi_arburst = r_txn_burst;
                 if (m_axi_arready)
                     wstate_next = W_FWD_RD_DATA;
             end
 
+            // Read data: pure pass-through.  The device's READY is the memory side's READY and
+            // the memory's VALID is the device's VALID, so a beat is never taken from the memory
+            // before the device accepts it.  RLAST is generated from the beat count.
             W_FWD_RD_DATA: begin
-                m_axi_rready = 1'b1;
-                if (m_axi_rvalid) begin
-                    s_axi_rvalid = 1'b1;
-                    s_axi_rid    = r_txn_id;
-                    s_axi_rdata  = m_axi_rdata;
-                    s_axi_rresp  = m_axi_rresp;
-                    s_axi_rlast  = 1'b1;
-                    if (s_axi_rready)
-                        wstate_next = W_IDLE;
-                end
+                m_axi_rready = s_axi_rready;
+                s_axi_rvalid = m_axi_rvalid;
+                s_axi_rid    = r_txn_id;
+                s_axi_rdata  = m_axi_rdata;
+                s_axi_rresp  = m_axi_rresp;
+                s_axi_rlast  = r_last_beat;
+                if (m_axi_rvalid && s_axi_rready && r_last_beat)
+                    wstate_next = W_IDLE;
             end
 
             W_FWD_WR_ADDR: begin
                 m_axi_awvalid = 1'b1;
                 m_axi_awaddr  = r_translated_addr;
                 m_axi_awid    = r_txn_id;
-                m_axi_awlen   = 8'b0;
-                m_axi_awsize  = 3'b010;
-                m_axi_awburst = 2'b01;
+                m_axi_awlen   = r_txn_len;
+                m_axi_awsize  = r_txn_size;
+                m_axi_awburst = r_txn_burst;
                 if (m_axi_awready)
                     wstate_next = W_FWD_WR_DATA;
             end
 
+            // Write data: pass-through beat by beat; WLAST generated from the beat count.
             W_FWD_WR_DATA: begin
-                m_axi_wvalid = 1'b1;
-                m_axi_wdata  = r_txn_wdata;
-                m_axi_wstrb  = r_txn_wstrb;
-                m_axi_wlast  = 1'b1;
-                if (m_axi_wready)
+                m_axi_wvalid = s_axi_wvalid;
+                m_axi_wdata  = s_axi_wdata;
+                m_axi_wstrb  = s_axi_wstrb;
+                m_axi_wlast  = r_last_beat;
+                s_axi_wready = m_axi_wready;
+                if (s_axi_wvalid && m_axi_wready && r_last_beat)
                     wstate_next = W_FWD_WR_RESP;
             end
 
+            // Write response: pass-through; held until the device accepts it.
             W_FWD_WR_RESP: begin
-                m_axi_bready = 1'b1;
-                if (m_axi_bvalid) begin
-                    s_axi_bvalid = 1'b1;
-                    s_axi_bid    = r_txn_id;
-                    s_axi_bresp  = m_axi_bresp;
-                    if (s_axi_bready)
-                        wstate_next = W_IDLE;
-                end
+                m_axi_bready = s_axi_bready;
+                s_axi_bvalid = m_axi_bvalid;
+                s_axi_bid    = r_txn_id;
+                s_axi_bresp  = m_axi_bresp;
+                if (m_axi_bvalid && s_axi_bready)
+                    wstate_next = W_IDLE;
             end
 
+            // Faulted read: SLVERR on every beat of the burst, RLAST on the last
             W_ERR_RD_RESP: begin
                 s_axi_rvalid = 1'b1;
                 s_axi_rid    = r_txn_id;
                 s_axi_rdata  = '0;
                 s_axi_rresp  = 2'b10; // SLVERR
-                s_axi_rlast  = 1'b1;
-                if (s_axi_rready)
+                s_axi_rlast  = r_last_beat;
+                if (s_axi_rready && r_last_beat)
                     wstate_next = W_IDLE;
+            end
+
+            // Faulted write: swallow the burst's data, then answer SLVERR
+            W_ERR_WR_DRAIN: begin
+                s_axi_wready = 1'b1;
+                if (s_axi_wvalid && r_last_beat)
+                    wstate_next = W_ERR_WR_RESP;
             end
 
             W_ERR_WR_RESP: begin

@@ -82,6 +82,7 @@ module tb_audit_iommu_axi_wrapper;
     logic [AXI_ADDR_W-1:0]  slv_wr_addr;
     logic [AXI_ID_W-1:0]    slv_wr_id;
     logic [AXI_DATA_W-1:0]  slv_wr_data_v;
+    logic [7:0]             slv_rd_len, slv_rd_cnt, slv_wr_cnt;
 
     always_ff @(posedge clk) begin
         if (srst) begin
@@ -97,21 +98,24 @@ module tb_audit_iommu_axi_wrapper;
             // Clear rvalid when accepted
             if (m_axi_rvalid && m_axi_rready) begin
                 m_axi_rvalid  <= 0;
-                m_axi_arready <= 1;
+                if (m_axi_rlast) m_axi_arready <= 1;
             end
-            // Produce response
+            // Produce response: len+1 beats (burst-capable model)
             if (slv_rd_pend && !m_axi_rvalid) begin
                 m_axi_rvalid  <= 1;
-                m_axi_rdata   <= slave_mem[slv_rd_addr[15:2]];
+                m_axi_rdata   <= slave_mem[(slv_rd_addr[15:2] + slv_rd_cnt) & 14'h3FFF];
                 m_axi_rresp   <= 2'b00;
-                m_axi_rlast   <= 1;
+                m_axi_rlast   <= (slv_rd_cnt == slv_rd_len);
                 m_axi_rid     <= slv_rd_id;
-                slv_rd_pend   <= 0;
+                slv_rd_cnt    <= slv_rd_cnt + 1;
+                if (slv_rd_cnt == slv_rd_len) slv_rd_pend <= 0;
             end
             // Accept AR
             if (m_axi_arvalid && m_axi_arready && !slv_rd_pend) begin
                 slv_rd_addr   <= m_axi_araddr;
                 slv_rd_id     <= m_axi_arid;
+                slv_rd_len    <= m_axi_arlen;
+                slv_rd_cnt    <= 0;
                 slv_rd_pend   <= 1;
                 m_axi_arready <= 0;
             end
@@ -126,18 +130,21 @@ module tb_audit_iommu_axi_wrapper;
             if (m_axi_awvalid && m_axi_awready) begin
                 slv_wr_addr      <= m_axi_awaddr;
                 slv_wr_id        <= m_axi_awid;
+                slv_wr_cnt       <= 0;
                 slv_wr_addr_pend <= 1;
                 m_axi_awready    <= 0;
             end
             // Accept W
             if (m_axi_wvalid && m_axi_wready) begin
-                slv_wr_data_v    <= m_axi_wdata;
-                slv_wr_data_pend <= 1;
-                m_axi_wready     <= 0;
+                slave_mem[(slv_wr_addr[15:2] + slv_wr_cnt) & 14'h3FFF] <= m_axi_wdata;
+                slv_wr_cnt       <= slv_wr_cnt + 1;
+                if (m_axi_wlast) begin
+                    slv_wr_data_pend <= 1;
+                    m_axi_wready     <= 0;
+                end
             end
             // Complete write
             if (slv_wr_addr_pend && slv_wr_data_pend && !m_axi_bvalid) begin
-                slave_mem[slv_wr_addr[15:2]] <= slv_wr_data_v;
                 m_axi_bvalid      <= 1;
                 m_axi_bresp       <= 2'b00;
                 m_axi_bid         <= slv_wr_id;
@@ -260,7 +267,9 @@ module tb_audit_iommu_axi_wrapper;
         s_axi_wstrb  = 4'hF;
         s_axi_wlast  = 1;
         s_axi_wvalid = 1;
+        timeout = 0;
         @(posedge clk);
+        while (!s_axi_wready && timeout < 200) begin @(posedge clk); timeout = timeout + 1; end
         @(negedge clk);
         s_axi_wvalid = 0;
         s_axi_wlast  = 0;
@@ -417,19 +426,36 @@ module tb_audit_iommu_axi_wrapper;
     endtask
 
     // ===================== AUDIT additions =====================
-    axi_chan_mon #(.W(AXI_DATA_W+2+AXI_ID_W+1), .NAME("IOMMU s_axi R")) mon_r (.clk, .rst(srst), .valid(s_axi_rvalid), .ready(s_axi_rready), .payload({s_axi_rdata, s_axi_rresp, s_axi_rid, s_axi_rlast}));
+    axi_chan_mon #(.W(AXI_DATA_W+2+AXI_ID_W+1), .NAME("IOMMU s_axi R"), .ALLOW_B2B(1)) mon_r (.clk, .rst(srst), .valid(s_axi_rvalid), .ready(s_axi_rready), .payload({s_axi_rdata, s_axi_rresp, s_axi_rid, s_axi_rlast}));
     axi_chan_mon #(.W(2+AXI_ID_W), .NAME("IOMMU s_axi B")) mon_b (.clk, .rst(srst), .valid(s_axi_bvalid), .ready(s_axi_bready), .payload({s_axi_bresp, s_axi_bid}));
     axi_chan_mon #(.W(AXI_ADDR_W+8), .NAME("IOMMU m_axi AR"), .ALLOW_B2B(1)) mon_mar (.clk, .rst(srst), .valid(m_axi_arvalid), .ready(m_axi_arready), .payload({m_axi_araddr, m_axi_arlen}));
     axi_chan_mon #(.W(AXI_ADDR_W+8), .NAME("IOMMU m_axi AW"), .ALLOW_B2B(1)) mon_maw (.clk, .rst(srst), .valid(m_axi_awvalid), .ready(m_axi_awready), .payload({m_axi_awaddr, m_axi_awlen}));
 
+    logic [31:0] rcap [0:15]; logic [1:0] rrcap [0:15]; logic rlastcap;
+    logic [1:0] bresp_last;
     int r_hs, b_hs, wbeats, rbeats, mawlen, marlen;
     always @(posedge clk) begin
-        if (s_axi_rvalid && s_axi_rready) begin r_hs++; rbeats++; end
-        if (s_axi_bvalid && s_axi_bready) b_hs++;
+        if (s_axi_rvalid && s_axi_rready) begin r_hs++; rcap[rbeats & 15] = s_axi_rdata; rrcap[rbeats & 15] = s_axi_rresp; rlastcap = s_axi_rlast; rbeats++; end
+        if (s_axi_bvalid && s_axi_bready) begin b_hs++; bresp_last = s_axi_bresp; end
         if (s_axi_wvalid && s_axi_wready) wbeats++;
         if (m_axi_awvalid && m_axi_awready) mawlen = m_axi_awlen;
         if (m_axi_arvalid && m_axi_arready) marlen = m_axi_arlen;
     end
+
+    axi_protocol_checker #(.AW_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .W_PW(AXI_DATA_W+AXI_STRB_W+1), .B_PW(AXI_ID_W+2), .AR_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .R_PW(AXI_ID_W+AXI_DATA_W+2+1), .NAME("iommu_dev"), .IDX(0)) chk_s (
+        .clk, .rst(srst),
+        .awvalid(s_axi_awvalid), .awready(s_axi_awready), .awpayload({s_axi_awid, s_axi_awaddr, s_axi_awlen, s_axi_awsize, s_axi_awburst}), .awlen(s_axi_awlen),
+        .wvalid(s_axi_wvalid), .wready(s_axi_wready), .wpayload({s_axi_wdata, s_axi_wstrb, s_axi_wlast}), .wlast(s_axi_wlast),
+        .bvalid(s_axi_bvalid), .bready(s_axi_bready), .bpayload({s_axi_bid, s_axi_bresp}),
+        .arvalid(s_axi_arvalid), .arready(s_axi_arready), .arpayload({s_axi_arid, s_axi_araddr, s_axi_arlen, s_axi_arsize, s_axi_arburst}), .arlen(s_axi_arlen),
+        .rvalid(s_axi_rvalid), .rready(s_axi_rready), .rpayload({s_axi_rid, s_axi_rdata, s_axi_rresp, s_axi_rlast}), .rlast(s_axi_rlast));
+    axi_protocol_checker #(.AW_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .W_PW(AXI_DATA_W+AXI_STRB_W+1), .B_PW(AXI_ID_W+2), .AR_PW(AXI_ID_W+AXI_ADDR_W+8+3+2), .R_PW(AXI_ID_W+AXI_DATA_W+2+1), .NAME("iommu_mem"), .IDX(0)) chk_m (
+        .clk, .rst(srst),
+        .awvalid(m_axi_awvalid), .awready(m_axi_awready), .awpayload({m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize, m_axi_awburst}), .awlen(m_axi_awlen),
+        .wvalid(m_axi_wvalid), .wready(m_axi_wready), .wpayload({m_axi_wdata, m_axi_wstrb, m_axi_wlast}), .wlast(m_axi_wlast),
+        .bvalid(m_axi_bvalid), .bready(m_axi_bready), .bpayload({m_axi_bid, m_axi_bresp}),
+        .arvalid(m_axi_arvalid), .arready(m_axi_arready), .arpayload({m_axi_arid, m_axi_araddr, m_axi_arlen, m_axi_arsize, m_axi_arburst}), .arlen(m_axi_arlen),
+        .rvalid(m_axi_rvalid), .rready(m_axi_rready), .rpayload({m_axi_rid, m_axi_rdata, m_axi_rresp, m_axi_rlast}), .rlast(m_axi_rlast));
 
     initial begin
         // 1. R channel with RREADY low for 6 cycles
@@ -446,7 +472,8 @@ module tb_audit_iommu_axi_wrapper;
         s_axi_awaddr = 34'h3000; s_axi_awid = 4'h2; s_axi_awlen = 0; s_axi_awvalid = 1;
         @(posedge clk); @(negedge clk); s_axi_awvalid = 0;
         @(negedge clk); s_axi_wdata = 32'h1234_5678; s_axi_wstrb = 4'hF; s_axi_wlast = 1; s_axi_wvalid = 1;
-        @(posedge clk); @(negedge clk); s_axi_wvalid = 0; s_axi_wlast = 0;
+        begin : wr1 int t; t = 0; @(posedge clk); while (!s_axi_wready && t < 200) begin @(posedge clk); t++; end end
+        @(negedge clk); s_axi_wvalid = 0; s_axi_wlast = 0;
         repeat (12) @(posedge clk);
         s_axi_bready = 1; repeat (4) @(posedge clk); #1;
         check("iommu_b_valid_held_until_bready", mon_b.drops == 0 && b_hs == 1);
@@ -469,6 +496,52 @@ module tb_audit_iommu_axi_wrapper;
         s_axi_wvalid = 0; repeat (20) @(posedge clk); #1;
         check("iommu_burst_write_awlen3_accepts_4_beats", wbeats == 4 && mawlen == 3);
         $display("       AWLEN=3 at the device port: %0d W beat(s) accepted, AWLEN forwarded to memory = %0d", wbeats, mawlen);
+        // 5. translated burst read: 4 beats from the translated address, RLAST on beat 4
+        reset_dut(); configure_iommu(22'h000_001, 1, 0);
+        setup_dc_entry(22'h000_001, 8'h01, 22'h000_002, MODE_SV32, 1, 1, 1);
+        setup_pte_at(16'h2004, 12'h000, 10'h004, 0, 0, 0, 1);
+        setup_pte_at(16'h4004, 12'h000, 10'h00A, 1, 1, 0, 1);
+        for (int k = 0; k < 4; k++) slave_mem[(16'hA000 >> 2) + k] = 32'h1000_0000 + k;
+        rbeats = 0; marlen = -1;
+        @(negedge clk); s_axi_araddr = 34'h0040_1000; s_axi_arid = 4'h1; s_axi_arlen = 3; s_axi_arvalid = 1; s_axi_rready = 1;
+        @(negedge clk); s_axi_arvalid = 0; repeat (60) @(posedge clk); #1;
+        check("iommu_translated_burst_read_data", rbeats == 4 && rcap[0] == 32'h1000_0000 && rcap[1] == 32'h1000_0001 && rcap[2] == 32'h1000_0002 && rcap[3] == 32'h1000_0003 && rlastcap == 1);
+        // 6. translated burst write: 4 beats land at the translated address
+        reset_dut(); configure_iommu(22'h000_001, 1, 0);
+        setup_dc_entry(22'h000_001, 8'h02, 22'h000_003, MODE_SV32, 1, 1, 1);
+        setup_pte_at(16'h3000, 12'h000, 10'h005, 0, 0, 0, 1);
+        setup_pte_at(16'h5004, 12'h000, 10'h00B, 1, 1, 0, 1);
+        b_hs = 0;
+        @(negedge clk); s_axi_awaddr = 34'h0000_1000; s_axi_awid = 4'h2; s_axi_awlen = 3; s_axi_awvalid = 1;
+        @(posedge clk); @(negedge clk); s_axi_awvalid = 0;
+        for (int k = 0; k < 4; k++) begin
+            s_axi_wdata = 32'hB000_0000 + k; s_axi_wstrb = 4'hF; s_axi_wlast = (k == 3); s_axi_wvalid = 1;
+            begin : wr_beat6 int t; t = 0; @(posedge clk); while (!s_axi_wready && t < 80) begin @(posedge clk); t++; end end
+            @(negedge clk);
+        end
+        s_axi_wvalid = 0; s_axi_wlast = 0; repeat (20) @(posedge clk); #1;
+        check("iommu_translated_burst_write_data", slave_mem[16'hB000 >> 2] == 32'hB000_0000 && slave_mem[(16'hB000 >> 2) + 3] == 32'hB000_0003 && b_hs == 1);
+        // 7. burst that crosses a 4 KB page is rejected: SLVERR on every beat, RLAST on the last
+        reset_dut(); configure_iommu(22'h000_001, 0, 0); rbeats = 0;
+        @(negedge clk); s_axi_araddr = 34'h0000_2FF8; s_axi_arid = 4'h1; s_axi_arlen = 3; s_axi_arvalid = 1; s_axi_rready = 1;
+        @(negedge clk); s_axi_arvalid = 0; repeat (30) @(posedge clk); #1;
+        check("iommu_burst_crossing_4k_slverr", rbeats == 4 && rrcap[0] == 2'b10 && rrcap[3] == 2'b10 && rlastcap == 1);
+        // 8. faulting burst write: data drained, one SLVERR response
+        reset_dut(); configure_iommu(22'h000_001, 1, 0);
+        setup_dc_entry(22'h000_001, 8'h02, 22'h0, MODE_SV32, 0, 0, 0);
+        b_hs = 0; wbeats = 0;
+        @(negedge clk); s_axi_awaddr = 34'h0000_1000; s_axi_awid = 4'h2; s_axi_awlen = 3; s_axi_awvalid = 1;
+        @(posedge clk); @(negedge clk); s_axi_awvalid = 0;
+        for (int k = 0; k < 4; k++) begin
+            s_axi_wdata = 32'hC000_0000 + k; s_axi_wstrb = 4'hF; s_axi_wlast = (k == 3); s_axi_wvalid = 1;
+            begin : wr_beat8 int t; t = 0; @(posedge clk); while (!s_axi_wready && t < 80) begin @(posedge clk); t++; end end
+            @(negedge clk);
+        end
+        s_axi_wvalid = 0; s_axi_wlast = 0; repeat (10) @(posedge clk); #1;
+        check("iommu_faulting_burst_write_drained_and_slverr", wbeats == 4 && b_hs == 1 && bresp_last == 2'b10);
+        // 9. the protocol checkers saw nothing on either port during the whole run
+        check("iommu_protocol_checker_clean", chk_s.errors == 0 && chk_m.errors == 0);
+        chk_s.report(); chk_m.report();
         $display("RESULTS %0d/%0d passed", pass_count, test_count); $finish;
     end
 endmodule

@@ -98,8 +98,25 @@ bash scripts/run_all.sh
 | `fault_handler` | 7 | 4 |
 | `iommu_reg_file` | 9 | 5 |
 | `iommu_core` | 10 | 6 |
-| `iommu_axi_wrapper` | 8 | 6 |
-| **Total** | **75** | **45** |
+| `iommu_axi_wrapper` | 9 | 6 |
+| audit tests (`tb/audit`) | 9 | - |
+| **Total** | **85** | **45** |
+
+## AXI protocol audit fixes (30 Nov 2026)
+
+An audit of the AXI wrapper found three bugs. All are fixed in `rtl/iommu_axi_wrapper.sv`; the tests are in [`tb/audit/tb_audit_iommu_axi_wrapper.sv`](tb/audit/tb_audit_iommu_axi_wrapper.sv) (run by `scripts/run_all_sv.sh`).
+
+| Bug | Fix | Test |
+|-----|-----|------|
+| R and B VALID dropped before READY and the beat was lost: the memory side was always READY and the response was passed on for one cycle. | R and B are pure pass-through: `m_axi_rready = s_axi_rready`, `m_axi_bready = s_axi_bready`, VALID and payload held by the memory side until the device accepts. | `iommu_r_valid_held_until_rready`, `iommu_b_valid_held_until_bready` |
+| Bursts were silently truncated to one beat (length forced to 0, RLAST forced). | Bursts are supported. The wrapper translates once per burst, forwards AxLEN/AxSIZE/AxBURST, passes data beat by beat and generates RLAST/WLAST from a beat counter. A faulting read returns SLVERR on every beat; a faulting write drains its data and returns one SLVERR. An INCR burst crossing a 4 KB page is rejected the same way (AXI forbids it). | `iommu_burst_read_arlen3_returns_4_beats`, `iommu_burst_write_awlen3_accepts_4_beats`, `iommu_translated_burst_read_data`, `iommu_translated_burst_write_data`, `iommu_burst_crossing_4k_slverr`, `iommu_faulting_burst_write_drained_and_slverr` |
+| The DMA (16-beat bursts) and this wrapper did not work together: the DMA's own 33-check testbench with the wrapper in the path failed 17. | Fixed by the burst support above. | `RISCV_DMA/tb/audit/tb_audit_dma_iommu.sv`: now 33 of 33 pass |
+
+Behaviour change: the wrapper now takes the first W beat only after it has translated the address (it used to latch one beat straight after AW). A master must hold WVALID until WREADY, as AXI requires; the repo's own SV testbench master did not and was fixed.
+
+The reusable AXI protocol checker [`tb/common/axi_protocol_checker.sv`](tb/common/axi_protocol_checker.sv) (VALID stable until READY, payload stable, no READY-to-VALID path, WLAST/RLAST on the right beat) watches the device and memory ports in the wrapper testbench and the audit test; a violation prints `[AXI-CHK]` and fails the test. CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+Test counts: SV before 9 of 9 files passing and audit 1 of 4; after 10 of 10 (9 files plus the audit file, 9 of 9 audit checks); CocoTB 9 of 9 files pass before and after.
 
 ## File Structure
 
@@ -173,7 +190,7 @@ RISCV_IOMMU/
 ## Limitations
 
 - Single-stage translation only (no two-stage / nested virtualisation)
-- Single-beat AXI transfers only (no burst support)
+- AXI bursts are supported (one translation per burst); an INCR burst that crosses a 4 KB page is answered with SLVERR. The PTW and device-context fetches stay single-beat
 - PTW does not set A/D bits (pre-set in page table entries)
 - No command queue (invalidation via register writes only)
 - No MSI remapping or ATS/PRI support
